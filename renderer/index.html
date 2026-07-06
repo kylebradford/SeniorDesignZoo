@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Motion Frequency Analyzer</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">MF</div>
+          <div>
+            <h1>Motion Frequency</h1>
+            <p>Video analysis workspace</p>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="addFilesBtn" class="primary-button" title="Add video files">Add Files</button>
+          <button id="addFolderBtn" class="secondary-button" title="Add a folder">Add Folder</button>
+        </div>
+
+        <div class="location-entry">
+          <label for="manualPath">Video or folder path</label>
+          <div class="path-row">
+            <input id="manualPath" type="text" placeholder="C:\videos\camera01.mp4" />
+            <button id="addPathBtn" title="Add path">+</button>
+          </div>
+        </div>
+
+        <div class="library-panel">
+          <div class="video-list-header">
+            <span>Video Library</span>
+            <div class="library-actions">
+              <button id="refreshBtn" title="Refresh">Refresh</button>
+              <button id="clearDataBtn" title="Clear selected processed video data" disabled>Clear Data</button>
+            </div>
+          </div>
+          <div class="library-legend" aria-label="Video status legend">
+            <span class="processed-camera complete" aria-hidden="true"></span>
+            <span>Processed</span>
+          </div>
+          <div id="videoList" class="video-list library-list"></div>
+        </div>
+
+        <div class="queue-panel">
+          <div class="video-list-header">
+            <span>Processing Queue</span>
+            <button id="clearQueueBtn" class="text-button" title="Clear processing queue">Clear</button>
+          </div>
+          <div class="queue-time-controls">
+            <label>
+              Start
+              <input id="queueStartTime" type="datetime-local" step="1" />
+            </label>
+            <label>
+              End
+              <input id="queueEndTime" type="datetime-local" step="1" />
+            </label>
+          </div>
+          <button id="processQueueBtn" class="primary-button" disabled>Process Queue</button>
+          <p id="queueDurationHint" class="queue-duration-hint"></p>
+          <button id="clearConflictBtn" class="secondary-button queue-conflict-button" hidden>Clear Conflicting Data</button>
+          <div id="queueList" class="video-list queue-list"></div>
+        </div>
+      </aside>
+
+      <main class="workspace">
+        <section class="topbar">
+          <div>
+            <p class="eyebrow">Selected Video</p>
+            <h2 id="selectedTitle">No video selected</h2>
+            <p id="selectedPath" class="selected-path"></p>
+            <div id="selectedProgress" class="selected-progress" hidden>
+              <div class="progress-header">
+                <span id="selectedProgressLabel">Analysis progress</span>
+                <strong id="selectedProgressPercent">0%</strong>
+              </div>
+              <div class="progress-track">
+                <div id="selectedProgressBar" class="progress-fill"></div>
+              </div>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <div class="analysis-controls">
+              <label>
+                Sensitivity
+                <select id="sensitivitySelect">
+                  <option value="high" selected>High</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="low">Low</option>
+                </select>
+              </label>
+              <label>
+                Sample
+                <select id="sampleIntervalSelect">
+                  <option value="0.25">0.25s</option>
+                  <option value="0.5" selected>0.5s</option>
+                  <option value="1">1s</option>
+                </select>
+              </label>
+            </div>
+            <button id="analyzeBtn" class="primary-button" disabled>Analyze Motion</button>
+            <button id="deleteBtn" class="danger-button" disabled>Remove</button>
+          </div>
+        </section>
+
+        <section class="range-panel">
+          <div class="section-header">
+            <div>
+              <h3>Date Explorer</h3>
+              <p>Select a date range to view motion across one or more analyzed videos.</p>
+            </div>
+          </div>
+          <div class="range-controls">
+            <label>
+              Start
+              <input id="rangeStartTime" type="datetime-local" step="1" />
+            </label>
+            <label>
+              End
+              <input id="rangeEndTime" type="datetime-local" step="1" />
+            </label>
+            <button id="exploreRangeBtn" class="primary-button">Explore Range</button>
+            <button id="clearRangeBtn" class="secondary-button" disabled>Clear Range</button>
+          </div>
+        </section>
+
+        <section class="metrics-grid" aria-label="Motion metrics">
+          <div class="metric">
+            <span>Status</span>
+            <strong id="metricStatus">-</strong>
+          </div>
+          <div class="metric">
+            <span>Motion Events</span>
+            <strong id="metricEvents">-</strong>
+          </div>
+          <div class="metric">
+            <span>Motion Seconds</span>
+            <strong id="metricSeconds">-</strong>
+          </div>
+        </section>
+
+        <section class="chart-section">
+          <div class="section-header">
+            <div>
+              <h3>Motion Timeline</h3>
+              <p id="chartInfo">Bars show detected motion events by time bucket.</p>
+            </div>
+            <div id="statusPill" class="status-pill">Idle</div>
+          </div>
+          <div class="chart-legend">
+            <span><i class="legend-bar"></i>Events</span>
+          </div>
+          <canvas id="frequencyChart" height="260"></canvas>
+        </section>
+
+        <section class="heatmap-section">
+          <div class="section-header">
+            <div>
+              <h3>Motion Heat Map</h3>
+              <p id="heatmapInfo">Re-run analysis to generate a heat map for this video.</p>
+            </div>
+          </div>
+          <div id="heatmapFrame" class="heatmap-frame">
+            <div id="heatmapEmpty" class="heatmap-empty">No heat map yet.</div>
+            <img id="heatmapImage" alt="Motion heat map over still frame" hidden />
+          </div>
+        </section>
+
+        <section class="data-section">
+          <div class="section-header">
+            <div>
+              <h3>Motion Events</h3>
+              <p id="sampleSummary">Only timestamps where motion was detected are listed.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Event</th>
+                  <th>Time</th>
+                  <th>Motion Area</th>
+                </tr>
+              </thead>
+              <tbody id="samplesTable"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

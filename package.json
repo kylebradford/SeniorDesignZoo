@@ -1,0 +1,13 @@
+{
+  "name": "motion-frequency-app",
+  "version": "0.1.0",
+  "description": "Windows desktop app for video motion frequency analysis.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "backend": "python backend/server.py"
+  },
+  "devDependencies": {
+    "electron": "^31.0.0"
+  }
+}
