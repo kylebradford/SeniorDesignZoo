@@ -1,4 +1,5 @@
 import base64
+import time
 from dataclasses import dataclass
 
 import cv2
@@ -73,6 +74,151 @@ def read_video_metadata(path):
             "fps": round(fps, 3),
             "total_frames": total_frames,
         }
+    finally:
+        capture.release()
+
+
+def motion_boxes(frame, previous_gray, threshold=0.003, min_area=80):
+    resized = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (21, 21), 0)
+
+    if previous_gray is None:
+        return gray, []
+
+    diff = cv2.absdiff(previous_gray, gray)
+    _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+    thresh = cv2.dilate(thresh, None, iterations=2)
+    changed_pixels = cv2.countNonZero(thresh)
+    total_pixels = thresh.shape[0] * thresh.shape[1]
+    score = changed_pixels / total_pixels if total_pixels else 0
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    motion_area = sum(cv2.contourArea(contour) for contour in contours)
+
+    if score < threshold or motion_area < min_area:
+        return gray, []
+
+    frame_height, frame_width = frame.shape[:2]
+    scale_x = frame_width / 480
+    scale_y = frame_height / 270
+    boxes = []
+    for contour in contours:
+        if cv2.contourArea(contour) < min_area:
+            continue
+        x, y, width, height = cv2.boundingRect(contour)
+        boxes.append(
+            (
+                int(x * scale_x),
+                int(y * scale_y),
+                int(width * scale_x),
+                int(height * scale_y),
+            )
+        )
+
+    return gray, boxes
+
+
+def iter_motion_overlay_frames(path, threshold=0.003, min_area=80):
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        raise ValueError("Unable to open video file.")
+
+    fps = capture.get(cv2.CAP_PROP_FPS) or 24
+    frame_delay = 1 / fps if fps > 0 else 1 / 24
+    previous_gray = None
+
+    try:
+        while True:
+            started_at = time.monotonic()
+            ok, frame = capture.read()
+            if not ok:
+                break
+
+            previous_gray, boxes = motion_boxes(
+                frame,
+                previous_gray,
+                threshold=threshold,
+                min_area=min_area,
+            )
+            annotated = frame.copy()
+            for x, y, width, height in boxes:
+                cv2.rectangle(annotated, (x, y), (x + width, y + height), (0, 255, 0), 2)
+                cv2.putText(
+                    annotated,
+                    "motion",
+                    (x, max(18, y - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 255, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+            ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            if ok:
+                yield buffer.tobytes()
+
+            elapsed = time.monotonic() - started_at
+            if elapsed < frame_delay:
+                time.sleep(frame_delay - elapsed)
+    finally:
+        capture.release()
+
+
+def motion_overlay_frame(path, timestamp_seconds, threshold=0.003, min_area=80):
+    """Return one annotated JPEG frame for a seekable preview position."""
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        raise ValueError("Unable to open video file.")
+
+    try:
+        fps = capture.get(cv2.CAP_PROP_FPS) or 24
+        frame_index = max(0, int(round(float(timestamp_seconds) * fps)))
+        previous_index = max(0, frame_index - 1)
+
+        capture.set(cv2.CAP_PROP_POS_FRAMES, previous_index)
+        ok, previous_frame = capture.read()
+        if not ok:
+            raise ValueError("Unable to read video frame.")
+
+        if frame_index == previous_index:
+            frame = previous_frame
+            previous_gray = None
+        else:
+            ok, frame = capture.read()
+            if not ok:
+                raise ValueError("Unable to read video frame.")
+            previous_gray, _ = motion_boxes(
+                previous_frame,
+                None,
+                threshold=threshold,
+                min_area=min_area,
+            )
+
+        _, boxes = motion_boxes(
+            frame,
+            previous_gray,
+            threshold=threshold,
+            min_area=min_area,
+        )
+        annotated = frame.copy()
+        for x, y, width, height in boxes:
+            cv2.rectangle(annotated, (x, y), (x + width, y + height), (0, 255, 0), 2)
+            cv2.putText(
+                annotated,
+                "motion",
+                (x, max(18, y - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 255, 0),
+                2,
+                cv2.LINE_AA,
+            )
+
+        ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        if not ok:
+            raise ValueError("Unable to encode video frame.")
+        return buffer.tobytes()
     finally:
         capture.release()
 

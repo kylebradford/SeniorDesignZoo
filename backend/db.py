@@ -1,4 +1,5 @@
 import os
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -28,12 +29,15 @@ def initialize_database():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 analyzed_at TEXT,
                 error TEXT,
+                video_date TEXT,
                 start_time TEXT,
                 end_time TEXT,
                 duration_seconds REAL DEFAULT 0,
                 fps REAL DEFAULT 0,
                 total_frames INTEGER DEFAULT 0,
                 analysis_sample_interval REAL DEFAULT 0.5,
+                analysis_threshold REAL DEFAULT 0.003,
+                analysis_min_area INTEGER DEFAULT 80,
                 processed_frames INTEGER DEFAULT 0,
                 progress_percent REAL DEFAULT 0,
                 progress_message TEXT DEFAULT '',
@@ -68,6 +72,7 @@ def initialize_database():
             """
         )
         ensure_video_columns(connection)
+        clear_session_data(connection)
 
 
 def ensure_video_columns(connection):
@@ -76,9 +81,12 @@ def ensure_video_columns(connection):
         for row in connection.execute("PRAGMA table_info(videos)").fetchall()
     }
     migrations = {
+        "video_date": "ALTER TABLE videos ADD COLUMN video_date TEXT",
         "start_time": "ALTER TABLE videos ADD COLUMN start_time TEXT",
         "end_time": "ALTER TABLE videos ADD COLUMN end_time TEXT",
         "analysis_sample_interval": "ALTER TABLE videos ADD COLUMN analysis_sample_interval REAL DEFAULT 0.5",
+        "analysis_threshold": "ALTER TABLE videos ADD COLUMN analysis_threshold REAL DEFAULT 0.003",
+        "analysis_min_area": "ALTER TABLE videos ADD COLUMN analysis_min_area INTEGER DEFAULT 80",
         "processed_frames": "ALTER TABLE videos ADD COLUMN processed_frames INTEGER DEFAULT 0",
         "progress_percent": "ALTER TABLE videos ADD COLUMN progress_percent REAL DEFAULT 0",
         "progress_message": "ALTER TABLE videos ADD COLUMN progress_message TEXT DEFAULT ''",
@@ -88,12 +96,51 @@ def ensure_video_columns(connection):
         if column not in existing_columns:
             connection.execute(statement)
 
+    connection.execute(
+        """
+        UPDATE videos
+        SET video_date = substr(start_time, 1, 10)
+        WHERE video_date IS NULL
+          AND start_time IS NOT NULL
+        """
+    )
+
     existing_sample_columns = {
         row["name"]
         for row in connection.execute("PRAGMA table_info(motion_samples)").fetchall()
     }
     if "absolute_time" not in existing_sample_columns:
         connection.execute("ALTER TABLE motion_samples ADD COLUMN absolute_time TEXT")
+
+
+def clear_generated_files():
+    if not DATA_DIR.exists():
+        return
+
+    for item in DATA_DIR.iterdir():
+        if item.name.startswith(DB_PATH.name):
+            continue
+        if item.is_dir():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+
+
+def clear_session_data(connection=None):
+    owns_connection = connection is None
+    if owns_connection:
+        connection = get_connection()
+
+    try:
+        connection.execute("DELETE FROM motion_samples")
+        connection.execute("DELETE FROM video_artifacts")
+        connection.execute("DELETE FROM videos")
+        connection.execute("DELETE FROM sqlite_sequence WHERE name IN ('videos', 'motion_samples')")
+        connection.commit()
+        clear_generated_files()
+    finally:
+        if owns_connection:
+            connection.close()
 
 
 def row_to_dict(row):

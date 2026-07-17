@@ -2,12 +2,12 @@ const API_BASE = 'http://127.0.0.1:8765';
 
 const state = {
   videos: [],
-  selectedId: null,
+  selectedIds: [],
   processingQueueIds: [],
   isProcessingQueue: false,
   activeRange: null,
-  overlapConflictId: null,
-  pollTimer: null
+  pollTimer: null,
+  overlayTimer: null
 };
 
 const elements = {
@@ -15,39 +15,36 @@ const elements = {
   addFolderBtn: document.getElementById('addFolderBtn'),
   addPathBtn: document.getElementById('addPathBtn'),
   manualPath: document.getElementById('manualPath'),
-  refreshBtn: document.getElementById('refreshBtn'),
-  clearDataBtn: document.getElementById('clearDataBtn'),
   videoList: document.getElementById('videoList'),
-  queueStartTime: document.getElementById('queueStartTime'),
-  queueEndTime: document.getElementById('queueEndTime'),
+  queueDate: document.getElementById('queueDate'),
   processQueueBtn: document.getElementById('processQueueBtn'),
   queueDurationHint: document.getElementById('queueDurationHint'),
-  clearConflictBtn: document.getElementById('clearConflictBtn'),
   clearQueueBtn: document.getElementById('clearQueueBtn'),
   queueList: document.getElementById('queueList'),
-  selectedTitle: document.getElementById('selectedTitle'),
-  selectedPath: document.getElementById('selectedPath'),
   selectedProgress: document.getElementById('selectedProgress'),
   selectedProgressLabel: document.getElementById('selectedProgressLabel'),
   selectedProgressPercent: document.getElementById('selectedProgressPercent'),
   selectedProgressBar: document.getElementById('selectedProgressBar'),
   sensitivitySelect: document.getElementById('sensitivitySelect'),
   sampleIntervalSelect: document.getElementById('sampleIntervalSelect'),
-  analyzeBtn: document.getElementById('analyzeBtn'),
-  deleteBtn: document.getElementById('deleteBtn'),
-  rangeStartTime: document.getElementById('rangeStartTime'),
-  rangeEndTime: document.getElementById('rangeEndTime'),
+  rangeDate: document.getElementById('rangeDate'),
   exploreRangeBtn: document.getElementById('exploreRangeBtn'),
-  clearRangeBtn: document.getElementById('clearRangeBtn'),
-  metricStatus: document.getElementById('metricStatus'),
-  metricEvents: document.getElementById('metricEvents'),
-  metricSeconds: document.getElementById('metricSeconds'),
   statusPill: document.getElementById('statusPill'),
   chartInfo: document.getElementById('chartInfo'),
   frequencyChart: document.getElementById('frequencyChart'),
-  heatmapInfo: document.getElementById('heatmapInfo'),
   heatmapImage: document.getElementById('heatmapImage'),
   heatmapEmpty: document.getElementById('heatmapEmpty'),
+  videoPlayerInfo: document.getElementById('videoPlayerInfo'),
+  videoPlayerEmpty: document.getElementById('videoPlayerEmpty'),
+  motionVideoStage: document.getElementById('motionVideoStage'),
+  motionStream: document.getElementById('motionStream'),
+  motionOverlay: document.getElementById('motionOverlay'),
+  videoControls: document.getElementById('videoControls'),
+  videoPlayBtn: document.getElementById('videoPlayBtn'),
+  videoStopBtn: document.getElementById('videoStopBtn'),
+  videoScrubber: document.getElementById('videoScrubber'),
+  videoSeek: document.getElementById('videoSeek'),
+  videoTime: document.getElementById('videoTime'),
   sampleSummary: document.getElementById('sampleSummary'),
   samplesTable: document.getElementById('samplesTable')
 };
@@ -97,64 +94,23 @@ async function runAction(action) {
   }
 }
 
-function formatSeconds(value) {
-  const seconds = Number(value || 0);
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m ${(seconds % 60).toFixed(0)}s`;
-}
-
-function formatDateTime(value) {
-  if (!value) return '-';
-  const date = new Date(value);
+function formatDate(value) {
+  if (!value) return 'No date set';
+  const date = new Date(`${value}T00:00:00`);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString([], {
+  return date.toLocaleDateString([], {
     month: 'short',
     day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    second: '2-digit'
+    year: 'numeric'
   });
-}
-
-function toQueryDateTime(value) {
-  return value ? value : null;
-}
-
-function secondsBetween(start, end) {
-  const startDate = new Date(start);
-  const endDate = new Date(end);
-  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) return 0;
-  return Math.max(0, (endDate.getTime() - startDate.getTime()) / 1000);
-}
-
-function rangesOverlap(startA, endA, startB, endB) {
-  const aStart = new Date(startA).getTime();
-  const aEnd = new Date(endA).getTime();
-  const bStart = new Date(startB).getTime();
-  const bEnd = new Date(endB).getTime();
-
-  if ([aStart, aEnd, bStart, bEnd].some(Number.isNaN)) return false;
-  return aStart < bEnd && aEnd > bStart;
-}
-
-function totalVideoDuration(videos) {
-  return videos.reduce((total, video) => total + Math.max(0, Number(video.duration_seconds || 0)), 0);
 }
 
 function unknownDurationVideos(videos) {
   return videos.filter((video) => Number(video.duration_seconds || 0) <= 0);
 }
 
-function processedOverlap(start, end) {
-  const queuedIds = new Set(state.processingQueueIds);
-  return state.videos.find((video) => (
-    !queuedIds.has(video.id) &&
-    ['complete', 'analyzing'].includes(video.status) &&
-    video.start_time &&
-    video.end_time &&
-    rangesOverlap(start, end, video.start_time, video.end_time)
-  ));
+function videoMetaLine(video) {
+  return `${video.status} - ${formatDate(video.video_date)}`;
 }
 
 function progressPercent(video) {
@@ -170,8 +126,41 @@ function progressText(video) {
   return 'Not analyzed';
 }
 
-function selectedVideo() {
-  return state.videos.find((video) => video.id === state.selectedId) || null;
+function selectedVideos() {
+  const selected = new Set(state.selectedIds);
+  return state.videos.filter((video) => selected.has(video.id));
+}
+
+function syncDateExplorerSelection() {
+  const selectedDates = [...new Set(
+    selectedVideos().map((video) => video.video_date).filter(Boolean)
+  )];
+
+  if (selectedDates.length === 1) {
+    elements.rangeDate.type = 'date';
+    elements.rangeDate.readOnly = false;
+    elements.rangeDate.value = selectedDates[0];
+    elements.rangeDate.dataset.lastDate = selectedDates[0];
+    elements.exploreRangeBtn.disabled = false;
+    return;
+  }
+
+  if (selectedDates.length > 1) {
+    elements.rangeDate.type = 'text';
+    elements.rangeDate.readOnly = true;
+    elements.rangeDate.value = 'Multiple dates selected in Video Library';
+    elements.exploreRangeBtn.disabled = true;
+    return;
+  }
+
+  elements.rangeDate.type = 'date';
+  elements.rangeDate.readOnly = false;
+  elements.rangeDate.value = elements.rangeDate.dataset.lastDate || todayValue();
+  elements.exploreRangeBtn.disabled = false;
+}
+
+function processedVideos() {
+  return state.videos.filter((video) => video.status === 'complete');
 }
 
 function queuedVideos() {
@@ -181,33 +170,19 @@ function queuedVideos() {
     .filter(Boolean);
 }
 
-function selectedProcessedVideos() {
-  return queuedVideos().filter((video) => video.status === 'complete');
-}
-
-function queueDurationCheck() {
+function queueDateCheck() {
   const videos = queuedVideos();
-  const videoSeconds = totalVideoDuration(videos);
   const unknownVideos = unknownDurationVideos(videos);
 
   if (!videos.length) {
     return { ok: false, message: '', tone: 'neutral' };
   }
 
-  if (!elements.queueStartTime.value || !elements.queueEndTime.value) {
+  if (!elements.queueDate.value) {
     return {
       ok: false,
       tone: 'neutral',
-      message: `${videos.length} queued video(s), ${formatSeconds(videoSeconds)} total. Add queue start and end times.`
-    };
-  }
-
-  const rangeSeconds = secondsBetween(elements.queueStartTime.value, elements.queueEndTime.value);
-  if (rangeSeconds <= 0) {
-    return {
-      ok: false,
-      tone: 'error',
-      message: 'Queue end time must be after the queue start time.'
+      message: `${videos.length} queued video(s). Choose the date these videos belong to.`
     };
   }
 
@@ -219,32 +194,10 @@ function queueDurationCheck() {
     };
   }
 
-  const conflict = processedOverlap(elements.queueStartTime.value, elements.queueEndTime.value);
-  if (conflict) {
-    return {
-      ok: false,
-      tone: 'error',
-      conflictId: conflict.id,
-      conflictName: conflict.name,
-      message: `The selected time range overlaps already processed data from ${conflict.name}.`
-    };
-  }
-
-  const roundedVideoSeconds = Math.round(videoSeconds);
-  const roundedRangeSeconds = Math.round(rangeSeconds);
-  const difference = Math.abs(roundedVideoSeconds - roundedRangeSeconds);
-  if (difference !== 0) {
-    return {
-      ok: false,
-      tone: 'error',
-      message: `The length of the selected videos does not match the timestamps provided by a difference of ${formatSeconds(difference)}.`
-    };
-  }
-
   return {
     ok: true,
     tone: 'ok',
-    message: `${videos.length} queued video(s), ${formatSeconds(roundedVideoSeconds)} total. Timestamps match.`
+    message: ''
   };
 }
 
@@ -259,52 +212,46 @@ function currentAnalysisSettings() {
 
 function syncQueueSelection() {
   const availableIds = new Set(state.videos.map((video) => video.id));
-  state.processingQueueIds = state.processingQueueIds.filter((id) => availableIds.has(id));
+  state.processingQueueIds = state.processingQueueIds.filter((id) => {
+    const video = state.videos.find((candidate) => candidate.id === id);
+    return availableIds.has(id) && video?.status !== 'complete';
+  });
 }
 
 function renderQueueControls() {
   const hasQueue = state.processingQueueIds.length > 0;
-  const hasTimes = Boolean(elements.queueStartTime.value && elements.queueEndTime.value);
+  const hasDate = Boolean(elements.queueDate.value);
   const hasAnalyzing = queuedVideos().some((video) => video.status === 'analyzing');
-  const durationCheck = queueDurationCheck();
-  elements.processQueueBtn.disabled = !hasQueue || !hasTimes || hasAnalyzing || !durationCheck.ok;
+  const dateCheck = queueDateCheck();
+  elements.processQueueBtn.disabled = !hasQueue || !hasDate || hasAnalyzing || !dateCheck.ok;
   elements.clearQueueBtn.disabled = !hasQueue || hasAnalyzing;
-  elements.clearDataBtn.disabled = selectedProcessedVideos().length === 0 || hasAnalyzing;
-  state.overlapConflictId = hasAnalyzing ? null : durationCheck.conflictId || null;
-  elements.clearConflictBtn.hidden = !state.overlapConflictId;
-  elements.clearConflictBtn.disabled = !state.overlapConflictId || hasAnalyzing;
-  elements.clearConflictBtn.textContent = durationCheck.conflictName
-    ? `Clear ${durationCheck.conflictName} Data`
-    : 'Clear Conflicting Data';
-  elements.queueDurationHint.textContent = hasAnalyzing
-    ? 'Analyzing selected queue videos.'
-    : durationCheck.message;
-  elements.queueDurationHint.className = `queue-duration-hint ${hasAnalyzing ? 'neutral' : durationCheck.tone}`;
+  elements.queueDurationHint.textContent = hasAnalyzing ? '' : dateCheck.message;
+  elements.queueDurationHint.className = `queue-duration-hint ${hasAnalyzing ? 'neutral' : dateCheck.tone}`;
 }
 
 function renderVideos() {
-  if (state.videos.length === 0) {
-    elements.videoList.innerHTML = '<div class="empty-state">Add video files or a folder to begin.</div>';
+  const videos = processedVideos();
+  if (videos.length === 0) {
+    elements.videoList.innerHTML = '<div class="empty-state">Processed videos will appear here after the queue finishes.</div>';
     renderQueue();
     return;
   }
 
   elements.videoList.innerHTML = '';
-  for (const video of state.videos) {
+  for (const video of videos) {
     const item = document.createElement('div');
-    item.className = `video-item${video.id === state.selectedId ? ' active' : ''}`;
-    const checked = state.processingQueueIds.includes(video.id) ? 'checked' : '';
-    const disabled = video.status === 'analyzing' ? 'disabled' : '';
+    item.className = `video-item${state.selectedIds.includes(video.id) ? ' active' : ''}`;
+    const checked = state.selectedIds.includes(video.id) ? 'checked' : '';
     item.innerHTML = `
-      <label class="video-check" title="Select for batch analysis">
-        <input type="checkbox" data-video-check="${video.id}" ${checked} ${disabled} />
+      <label class="video-check" title="View processed data">
+        <input type="checkbox" data-video-check="${video.id}" ${checked} />
       </label>
       <button class="video-details" data-video-open="${video.id}" title="${escapeHtml(video.path)}">
         <strong>${escapeHtml(video.name)}</strong>
-        <span>${escapeHtml(video.status)} - ${formatSeconds(video.duration_seconds)}</span>
+        <span>${escapeHtml(videoMetaLine(video))}</span>
         ${renderVideoProgress(video)}
       </button>
-      <div class="processed-camera${video.status === 'complete' ? ' complete' : ''}" title="${video.status === 'complete' ? 'Processed' : 'Not processed'}"></div>
+      <button class="queue-remove video-remove" data-video-remove="${video.id}" title="Remove processed video and data">x</button>
     `;
     elements.videoList.appendChild(item);
   }
@@ -314,7 +261,7 @@ function renderVideos() {
 function renderQueue() {
   const videos = queuedVideos();
   if (!videos.length) {
-    elements.queueList.innerHTML = '<div class="empty-state">Select videos from the library.</div>';
+    elements.queueList.innerHTML = '<div class="empty-state">Add video files or a folder to fill the queue.</div>';
     renderQueueControls();
     return;
   }
@@ -327,10 +274,10 @@ function renderQueue() {
     item.dataset.queueId = video.id;
     item.innerHTML = `
       <div class="drag-handle" title="Drag to reorder">::</div>
-      <button class="queue-details" data-video-open="${video.id}" title="${escapeHtml(video.path)}">
+      <div class="queue-details" title="${escapeHtml(video.path)}">
         <strong>${index + 1}. ${escapeHtml(video.name)}</strong>
-        <span>${escapeHtml(video.status)} - ${formatSeconds(video.duration_seconds)}</span>
-      </button>
+        <span>${escapeHtml(videoMetaLine(video))}</span>
+      </div>
       <button class="queue-remove" data-queue-remove="${video.id}" title="Remove from queue">x</button>
     `;
     elements.queueList.appendChild(item);
@@ -358,80 +305,80 @@ function renderVideoProgress(video) {
 
 function renderEmptySelection() {
   state.activeRange = null;
-  elements.clearRangeBtn.disabled = true;
-  elements.selectedTitle.textContent = 'No video selected';
-  elements.selectedPath.textContent = '';
-  elements.analyzeBtn.disabled = true;
-  elements.deleteBtn.disabled = true;
-  elements.metricStatus.textContent = '-';
-  elements.metricEvents.textContent = '-';
-  elements.metricSeconds.textContent = '-';
-  elements.statusPill.textContent = 'Idle';
-  elements.selectedProgress.hidden = true;
-  elements.selectedProgressBar.style.width = '0%';
-  elements.selectedProgressPercent.textContent = '0%';
-  elements.chartInfo.textContent = 'Bars show detected motion events by time bucket.';
+  renderProcessingProgress();
+  elements.chartInfo.textContent = 'Bars show detected motion events across the selected data.';
+  clearVideoPlayer();
   renderHeatmap(null, null);
-  elements.sampleSummary.textContent = 'Only timestamps where motion was detected are listed.';
+  elements.sampleSummary.textContent = 'Only rows where motion was detected are listed.';
   elements.samplesTable.innerHTML = '';
   drawChart([]);
 }
 
 async function renderSelection() {
+  syncDateExplorerSelection();
   if (state.activeRange) {
     renderRangeSelection(state.activeRange);
     return;
   }
 
-  const video = selectedVideo();
-  if (!video) {
+  const videos = selectedVideos();
+  if (!videos.length) {
     renderEmptySelection();
     return;
   }
 
-  elements.selectedTitle.textContent = video.name;
-  elements.selectedPath.textContent = video.path;
-  elements.analyzeBtn.disabled = video.status === 'analyzing';
-  elements.deleteBtn.disabled = false;
-  elements.metricStatus.textContent = video.status;
-  elements.metricEvents.textContent = Number(video.motion_events || 0).toLocaleString();
-  elements.metricSeconds.textContent = formatSeconds(video.motion_seconds);
-  elements.statusPill.textContent = video.error ? video.error : statusLabel(video.status);
-  renderSelectedProgress(video);
+  const selectedDates = [...new Set(videos.map((video) => video.video_date).filter(Boolean))];
+  renderProcessingProgress();
 
   try {
-    const result = await request(`/videos/${video.id}/results`);
-    drawChart(result.samples || [], result.video);
-    renderHeatmap(result.artifact, result.video);
-    renderSamples(result.samples || [], result.video);
+    const results = await Promise.all(videos.map((video) => request(`/videos/${video.id}/results`)));
+    const samples = results.flatMap((result) => (result.samples || []).map((sample) => ({
+      ...sample,
+      video_id: result.video.id,
+      video_name: result.video.name,
+      video_date: result.video.video_date
+    })));
+    const context = {
+      selectedVideos: true,
+      singleVideo: videos.length === 1,
+      video_count: videos.length,
+      video_date: selectedDates.length === 1 ? selectedDates[0] : null,
+      duration_seconds: videos.length === 1 ? Number(videos[0].duration_seconds || 0) : 0,
+      video_name: videos.length === 1 ? videos[0].name : null
+    };
+    drawChart(samples, context);
+    if (videos.length === 1) {
+      renderHeatmap(results[0].artifact, results[0].video);
+      renderVideoPlayer(results[0].video);
+    } else {
+      renderHeatmap(null, context);
+      clearVideoPlayer('Select a single video to preview.');
+    }
+    renderSamples(samples, context);
   } catch (error) {
     drawChart([]);
-    renderHeatmap(null, video);
+    renderHeatmap(null, videos.length === 1 ? videos[0] : { selectedVideos: true, video_count: videos.length });
+    clearVideoPlayer();
     renderSamples([]);
   }
 }
 
 function renderRangeSelection(rangeResult) {
   const range = rangeResult.range;
-  elements.selectedTitle.textContent = 'Date Range';
-  elements.selectedPath.textContent = `${formatDateTime(range.start_time)} to ${formatDateTime(range.end_time)} - ${range.video_count} video(s)`;
-  elements.analyzeBtn.disabled = true;
-  elements.deleteBtn.disabled = true;
-  elements.metricStatus.textContent = 'range';
-  elements.metricEvents.textContent = Number(range.motion_events || 0).toLocaleString();
-  elements.metricSeconds.textContent = formatSeconds(range.motion_seconds);
-  elements.statusPill.textContent = 'Range loaded';
-  elements.selectedProgress.hidden = true;
+  renderProcessingProgress();
   drawChart(rangeResult.samples || [], range);
   renderHeatmap(rangeResult.artifact, range);
+  clearVideoPlayer();
   renderSamples(rangeResult.samples || [], range);
 }
 
-function renderSelectedProgress(video) {
-  const percent = progressPercent(video);
-  const shouldShow = video.status === 'analyzing';
-  elements.selectedProgress.hidden = !shouldShow;
-  elements.selectedProgressLabel.textContent = progressText(video);
+function renderProcessingProgress() {
+  const activeVideos = state.videos.filter((video) => video.status === 'analyzing');
+  const percent = activeVideos.length
+    ? activeVideos.reduce((total, video) => total + progressPercent(video), 0) / activeVideos.length
+    : 0;
+  elements.selectedProgress.hidden = false;
+  elements.selectedProgressLabel.textContent = 'Queue progress';
   elements.selectedProgressPercent.textContent = `${percent.toFixed(0)}%`;
   elements.selectedProgressBar.style.width = `${percent}%`;
 }
@@ -439,21 +386,21 @@ function renderSelectedProgress(video) {
 function renderSamples(samples, video = null) {
   if (!samples.length) {
     elements.sampleSummary.textContent = 'No sampled rows yet. Run analysis to populate this table.';
-    elements.samplesTable.innerHTML = '<tr><td colspan="4">No analysis data yet.</td></tr>';
+    elements.samplesTable.innerHTML = '<tr><td colspan="3">No analysis data yet.</td></tr>';
     return;
   }
 
   const motionSamples = samples.filter((sample) => sample.has_motion);
   if (!motionSamples.length) {
     elements.sampleSummary.textContent = `${samples.length.toLocaleString()} samples checked - no motion events detected.`;
-    elements.samplesTable.innerHTML = '<tr><td colspan="4">No motion events detected.</td></tr>';
+    elements.samplesTable.innerHTML = '<tr><td colspan="3">No motion events detected.</td></tr>';
     return;
   }
 
   elements.sampleSummary.textContent = [
     `${motionSamples.length.toLocaleString()} motion events`,
     `${samples.length.toLocaleString()} samples checked`,
-    video ? `duration ${formatSeconds(video.duration_seconds)}` : null
+    video?.video_date ? formatDate(video.video_date) : null
   ].filter(Boolean).join(' - ');
 
   elements.samplesTable.innerHTML = motionSamples
@@ -461,8 +408,8 @@ function renderSamples(samples, video = null) {
     .map((sample, index) => `
       <tr>
         <td>${index + 1}</td>
-        <td>${sample.absolute_time ? formatDateTime(sample.absolute_time) : formatSeconds(sample.timestamp_sec)}</td>
-        <td>${Number(sample.motion_area).toFixed(0)}</td>
+        <td>${escapeHtml(sample.video_name || video?.name || formatDate(sample.absolute_time || video?.video_date))}</td>
+        <td>${formatTimeLabel(sample.timestamp_sec)}</td>
       </tr>
     `)
     .join('');
@@ -473,53 +420,163 @@ function renderHeatmap(artifact, video = null) {
   if (!image) {
     elements.heatmapImage.hidden = true;
     elements.heatmapImage.removeAttribute('src');
-    elements.heatmapEmpty.hidden = false;
-    elements.heatmapInfo.textContent = video?.status === 'complete'
-      ? 'Re-run analysis to generate a heat map for this video.'
-      : 'Run analysis to generate a heat map for this video.';
+    const message = video?.selectedVideos && Number(video.video_count) > 1
+      ? 'Select a single video to view the heat map.'
+      : 'Add videos and select one in the Video Library to view data.';
+    elements.heatmapEmpty.hidden = !message;
+    elements.heatmapEmpty.textContent = message;
     return;
   }
 
   elements.heatmapImage.src = image;
   elements.heatmapImage.hidden = false;
   elements.heatmapEmpty.hidden = true;
-  const dimensions = artifact.width && artifact.height ? `${artifact.width} x ${artifact.height}` : '480 x 270';
-  const prefix = video?.start_time && video?.end_time ? 'Selected range' : 'Motion intensity';
-  elements.heatmapInfo.textContent = `${prefix} overlaid on a still frame (${dimensions}). Warmer areas moved more often.`;
 }
 
-function chooseBucketSize(durationSeconds) {
-  if (durationSeconds <= 120) return 5;
-  if (durationSeconds <= 600) return 15;
-  if (durationSeconds <= 1800) return 30;
-  return 60;
-}
-
-function sampleOffsetSeconds(sample, contextStartTime = null) {
-  if (contextStartTime && sample.absolute_time) {
-    return secondsBetween(contextStartTime, sample.absolute_time);
+function clearVideoPlayer(message = 'Add videos and select one in the Video Library to view data.') {
+  if (state.overlayTimer) {
+    clearTimeout(state.overlayTimer);
+    state.overlayTimer = null;
   }
-  return Number(sample.timestamp_sec || 0);
+  elements.motionStream.pause();
+  elements.motionStream.hidden = true;
+  elements.motionStream.removeAttribute('src');
+  elements.motionStream.dataset.src = '';
+  elements.motionStream.dataset.videoId = '';
+  elements.motionStream.load();
+  elements.motionVideoStage.hidden = true;
+  elements.motionOverlay.hidden = true;
+  elements.motionOverlay.removeAttribute('src');
+  elements.motionOverlay.dataset.src = '';
+  elements.videoControls.hidden = true;
+  elements.videoPlayBtn.textContent = 'Play';
+  elements.videoScrubber.hidden = true;
+  elements.videoSeek.value = '0';
+  elements.videoSeek.max = '0';
+  elements.videoTime.textContent = '0:00 / 0:00';
+  elements.videoPlayerEmpty.hidden = !message;
+  elements.videoPlayerEmpty.textContent = message;
+  elements.videoPlayerInfo.textContent = '';
 }
 
-function buildTimelineBuckets(samples, durationSeconds, contextStartTime = null) {
-  const bucketSize = chooseBucketSize(durationSeconds);
-  const bucketCount = Math.max(1, Math.ceil(Math.max(durationSeconds, 1) / bucketSize));
+function renderVideoPlayer(video) {
+  if (!video) return;
+
+  const cacheKey = encodeURIComponent(video.analyzed_at || video.id);
+  const src = `${API_BASE}/videos/${video.id}/file?v=${cacheKey}`;
+  elements.videoPlayerEmpty.hidden = true;
+  elements.motionVideoStage.hidden = false;
+  elements.videoControls.hidden = false;
+  elements.motionStream.hidden = false;
+  if (elements.motionStream.dataset.src !== src) {
+    elements.motionStream.dataset.src = src;
+    elements.motionStream.dataset.videoId = String(video.id);
+    elements.motionStream.src = src;
+    elements.motionStream.load();
+  }
+  scheduleMotionOverlay();
+  elements.videoPlayerInfo.textContent = `${video.name} with OpenCV motion boxes.`;
+}
+
+function scheduleMotionOverlay() {
+  if (state.overlayTimer) clearTimeout(state.overlayTimer);
+  state.overlayTimer = setTimeout(() => {
+    state.overlayTimer = null;
+    const videoId = elements.motionStream.dataset.videoId;
+    if (!videoId || elements.motionStream.hidden || elements.motionStream.readyState < 1) return;
+
+    const timestamp = Math.max(0, Number(elements.motionStream.currentTime || 0)).toFixed(3);
+    const src = `${API_BASE}/videos/${videoId}/overlay-frame?time=${timestamp}`;
+    if (elements.motionOverlay.dataset.src === src) return;
+    elements.motionOverlay.dataset.src = src;
+    elements.motionOverlay.hidden = false;
+    elements.motionOverlay.src = src;
+  }, 100);
+}
+
+function updateVideoScrubber() {
+  const duration = Number(elements.motionStream.duration || 0);
+  const currentTime = Math.max(0, Number(elements.motionStream.currentTime || 0));
+  if (!Number.isFinite(duration) || duration <= 0) return;
+
+  elements.videoScrubber.hidden = false;
+  elements.videoSeek.max = String(duration);
+  elements.videoSeek.value = String(Math.min(currentTime, duration));
+  elements.videoTime.textContent = `${formatTimeLabel(currentTime)} / ${formatTimeLabel(duration)}`;
+}
+
+function updateVideoControls() {
+  elements.videoPlayBtn.textContent = elements.motionStream.paused ? 'Play' : 'Pause';
+}
+
+function formatTimeLabel(value) {
+  const totalSeconds = Math.max(0, Math.round(Number(value || 0)));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+function buildChartBuckets(samples, context = null) {
+  if (context?.selectedVideos && context?.singleVideo) {
+    const bucketCount = 10;
+    const durationSeconds = Math.max(
+      Number(context.duration_seconds || 0),
+      ...samples.map((sample) => Number(sample.timestamp_sec || 0)),
+      1
+    );
+    const sectionSeconds = Math.max(durationSeconds / bucketCount, 0.001);
+    const buckets = Array.from({ length: bucketCount }, (_, index) => {
+      const start = index * sectionSeconds;
+      const end = index === bucketCount - 1 ? durationSeconds : (index + 1) * sectionSeconds;
+      return {
+        label: `${formatTimeLabel(start)}-${formatTimeLabel(end)}`,
+        events: 0,
+        samples: 0
+      };
+    });
+
+    for (const sample of samples) {
+      const timestamp = Math.max(0, Number(sample.timestamp_sec || 0));
+      const index = Math.min(bucketCount - 1, Math.floor(timestamp / sectionSeconds));
+      const bucket = buckets[index];
+      bucket.samples += 1;
+      bucket.events += sample.has_motion ? 1 : 0;
+    }
+
+    return buckets;
+  }
+
+  if (context?.date || context?.selectedVideos) {
+    const byVideo = new Map();
+    for (const sample of samples) {
+      const label = sample.video_name || `Video ${sample.video_id}`;
+      if (!byVideo.has(label)) {
+        byVideo.set(label, { label, events: 0, samples: 0 });
+      }
+      const bucket = byVideo.get(label);
+      bucket.samples += 1;
+      bucket.events += sample.has_motion ? 1 : 0;
+    }
+    return Array.from(byVideo.values());
+  }
+
+  const bucketCount = Math.max(1, Math.min(20, Math.ceil(samples.length / 8)));
+  const maxTimestamp = Math.max(1, ...samples.map((sample) => Number(sample.timestamp_sec || 0)));
   const buckets = Array.from({ length: bucketCount }, (_, index) => ({
-    start: index * bucketSize,
+    label: `Segment ${index + 1}`,
     events: 0,
     samples: 0
   }));
 
   for (const sample of samples) {
-    const timestamp = sampleOffsetSeconds(sample, contextStartTime);
-    const index = Math.min(bucketCount - 1, Math.floor(timestamp / bucketSize));
+    const timestamp = Number(sample.timestamp_sec || 0);
+    const index = Math.min(bucketCount - 1, Math.floor((timestamp / maxTimestamp) * bucketCount));
     const bucket = buckets[index];
     bucket.samples += 1;
     bucket.events += sample.has_motion ? 1 : 0;
   }
 
-  return { bucketSize, buckets };
+  return buckets;
 }
 
 function drawChart(samples, context = null) {
@@ -549,26 +606,29 @@ function drawChart(samples, context = null) {
   ctx.stroke();
 
   if (!samples.length) {
-    elements.chartInfo.textContent = 'Bars show detected motion events by time bucket.';
+    elements.chartInfo.textContent = 'Bars show detected motion events across the selected data.';
     ctx.fillStyle = '#6f6d65';
     ctx.font = '14px Segoe UI, Arial';
-    ctx.fillText('No chart data yet. Run analysis to populate the timeline.', padding.left + 12, padding.top + 34);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('No chart data yet. Run analysis to populate the timeline.', width / 2, height / 2);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
     return;
   }
 
-  const contextStartTime = context?.start_time || null;
-  const durationSeconds = Number(
-    context?.duration_seconds ||
-    (context?.start_time && context?.end_time ? secondsBetween(context.start_time, context.end_time) : 0) ||
-    samples[samples.length - 1]?.timestamp_sec ||
-    1
-  );
-  const { bucketSize, buckets } = buildTimelineBuckets(samples, durationSeconds, contextStartTime);
+  const buckets = buildChartBuckets(samples, context);
   const maxEvents = Math.max(1, ...buckets.map((bucket) => bucket.events));
   const barGap = buckets.length > 40 ? 2 : 6;
   const barWidth = Math.max(3, (plotWidth - barGap * (buckets.length - 1)) / buckets.length);
 
-  elements.chartInfo.textContent = `Showing ${buckets.length} buckets at ${formatSeconds(bucketSize)} each. Bars are detected motion events.`;
+  elements.chartInfo.textContent = context?.date
+    ? `Showing detected motion events for ${buckets.length} video(s) on ${formatDate(context.date)}.`
+    : context?.selectedVideos && context?.singleVideo
+    ? `Showing motion events across 10 equal sections of ${context.video_name || 'the selected video'}.`
+    : context?.selectedVideos
+    ? `Showing combined motion events for ${context.video_count} selected video(s).`
+    : `Showing detected motion events across ${buckets.length} video segment(s).`;
 
   ctx.strokeStyle = '#eceae1';
   ctx.fillStyle = '#6f6d65';
@@ -600,13 +660,24 @@ function drawChart(samples, context = null) {
 
   ctx.fillStyle = '#6f6d65';
   ctx.font = '12px Segoe UI, Arial';
-  const labelStep = Math.max(1, Math.ceil(buckets.length / 10));
-  buckets.forEach((bucket, index) => {
-    const x = padding.left + index * (barWidth + barGap);
-    if (index % labelStep === 0) {
-      ctx.fillText(contextStartTime ? formatDateTime(new Date(new Date(contextStartTime).getTime() + bucket.start * 1000).toISOString()) : formatSeconds(bucket.start), x, height - 16);
+  if (context?.selectedVideos && context?.singleVideo) {
+    const durationSeconds = Math.max(1, Number(context.duration_seconds || 0));
+    const tickCount = 4;
+    for (let index = 0; index <= tickCount; index += 1) {
+      const x = padding.left + (plotWidth * index) / tickCount;
+      ctx.textAlign = index === 0 ? 'left' : index === tickCount ? 'right' : 'center';
+      ctx.fillText(formatTimeLabel((durationSeconds * index) / tickCount), x, height - 16);
     }
-  });
+    ctx.textAlign = 'left';
+  } else {
+    const labelStep = Math.max(1, Math.ceil(buckets.length / 10));
+    buckets.forEach((bucket, index) => {
+      const x = padding.left + index * (barWidth + barGap);
+      if (index % labelStep === 0) {
+        ctx.fillText(bucket.label, x, height - 16);
+      }
+    });
+  }
 
   ctx.fillText(String(maxEvents), padding.left - 28, padding.top + 4);
 
@@ -618,13 +689,6 @@ function drawChart(samples, context = null) {
 
 }
 
-function statusLabel(status) {
-  if (status === 'analyzing') return 'Analyzing video';
-  if (status === 'complete') return 'Analysis complete';
-  if (status === 'error') return 'Analysis failed';
-  return 'Ready';
-}
-
 function escapeHtml(value) {
   return String(value || '')
     .replaceAll('&', '&amp;')
@@ -634,17 +698,24 @@ function escapeHtml(value) {
     .replaceAll("'", '&#039;');
 }
 
+function todayValue() {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
+}
+
 async function loadVideos() {
   const payload = await request('/videos');
   state.videos = payload.videos || [];
   syncQueueSelection();
-  if (state.selectedId && !state.videos.some((video) => video.id === state.selectedId)) {
-    state.selectedId = null;
-  }
-  if (!state.selectedId && state.videos.length) {
-    state.selectedId = state.videos[0].id;
+  const processed = processedVideos();
+  const processedIds = new Set(processed.map((video) => video.id));
+  state.selectedIds = state.selectedIds.filter((id) => processedIds.has(id));
+  if (!state.selectedIds.length && processed.length) {
+    state.selectedIds = [processed[0].id];
   }
   renderVideos();
+  renderProcessingProgress();
   if (!state.activeRange) {
     await renderSelection();
   }
@@ -661,43 +732,61 @@ async function addLocation(location) {
     })
   });
   state.activeRange = null;
+  const addedIds = (result.added || []).map((video) => video.id);
+  const requeuedIds = [];
+  const alreadyQueuedIds = [];
+  for (const video of result.existing || []) {
+    if (!['pending', 'error'].includes(video.status)) continue;
+    if (state.processingQueueIds.includes(video.id)) {
+      alreadyQueuedIds.push(video.id);
+    } else {
+      requeuedIds.push(video.id);
+    }
+  }
+  for (const id of [...addedIds, ...requeuedIds]) {
+    if (!state.processingQueueIds.includes(id)) {
+      state.processingQueueIds.push(id);
+    }
+  }
   await loadVideos();
-  if (result.skipped?.length) {
+  if (requeuedIds.length) {
+    elements.statusPill.textContent = requeuedIds.length === 1
+      ? 'Video re-added to the queue.'
+      : `${requeuedIds.length} videos re-added to the queue.`;
+  } else if (alreadyQueuedIds.length) {
+    elements.statusPill.textContent = alreadyQueuedIds.length === 1
+      ? 'This video is already in the queue.'
+      : `${alreadyQueuedIds.length} videos are already in the queue.`;
+  } else if (result.existing?.length) {
+    elements.statusPill.textContent = result.existing.length === 1
+      ? 'This video already has processed data.'
+      : `${result.existing.length} videos already have processed data.`;
+  } else if (result.skipped?.length) {
     elements.statusPill.textContent = `${result.skipped.length} video(s) skipped. Make sure they are readable video files.`;
+  } else if (addedIds.length) {
+    elements.statusPill.textContent = `Video(s) added to the queue.`;
   }
   return result;
 }
 
 async function selectVideo(id) {
   state.activeRange = null;
-  elements.clearRangeBtn.disabled = true;
-  state.selectedId = id;
+  state.selectedIds = [id];
   renderVideos();
   await renderSelection();
-}
-
-async function analyzeSelected() {
-  const video = selectedVideo();
-  if (!video) return;
-  await request(`/videos/${video.id}/analyze`, {
-    method: 'POST',
-    body: JSON.stringify(currentAnalysisSettings())
-  });
-  await loadVideos();
-  beginPolling();
 }
 
 async function processQueue() {
   const videos = queuedVideos().filter((video) => video.status !== 'analyzing');
   if (!videos.length) return;
-  if (!elements.queueStartTime.value || !elements.queueEndTime.value) {
-    throw new Error('Queue start and end date/time are required.');
+  if (!elements.queueDate.value) {
+    throw new Error('Choose a date for the queued videos.');
   }
-  const durationCheck = queueDurationCheck();
-  if (!durationCheck.ok) {
-    elements.queueDurationHint.textContent = durationCheck.message;
-    elements.queueDurationHint.className = `queue-duration-hint ${durationCheck.tone}`;
-    throw new Error(durationCheck.message || 'Fix the queue times before processing.');
+  const dateCheck = queueDateCheck();
+  if (!dateCheck.ok) {
+    elements.queueDurationHint.textContent = dateCheck.message;
+    elements.queueDurationHint.className = `queue-duration-hint ${dateCheck.tone}`;
+    throw new Error(dateCheck.message || 'Choose a valid queue date before processing.');
   }
 
   const settings = currentAnalysisSettings();
@@ -711,8 +800,7 @@ async function processQueue() {
       body: JSON.stringify({
         ...settings,
         video_ids: state.processingQueueIds,
-        start_time: toQueryDateTime(elements.queueStartTime.value),
-        end_time: toQueryDateTime(elements.queueEndTime.value)
+        video_date: elements.queueDate.value
       })
     });
   } catch (error) {
@@ -729,78 +817,46 @@ async function processQueue() {
 }
 
 async function exploreRange() {
-  const start = elements.rangeStartTime.value;
-  const end = elements.rangeEndTime.value;
-  if (!start || !end) {
-    throw new Error('Start and end date/time are required.');
+  const date = elements.rangeDate.value;
+  if (!date) {
+    throw new Error('Choose a date to explore.');
   }
 
-  elements.statusPill.textContent = 'Loading range';
-  const result = await request(`/range-results?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`);
-  state.activeRange = result;
-  elements.clearRangeBtn.disabled = false;
-  renderRangeSelection(result);
-}
-
-async function clearRange() {
   state.activeRange = null;
-  elements.clearRangeBtn.disabled = true;
+  state.selectedIds = processedVideos()
+    .filter((video) => video.video_date === date)
+    .map((video) => video.id);
+  renderVideos();
   await renderSelection();
 }
 
-async function clearDataByIds(videoIds) {
-  const result = await request('/videos/clear-data', {
-    method: 'POST',
-    body: JSON.stringify({
-      video_ids: videoIds
-    })
-  });
+async function deleteLibraryVideo(videoId) {
+  await request(`/videos/${videoId}`, { method: 'DELETE' });
+  state.selectedIds = state.selectedIds.filter((id) => id !== videoId);
+  state.processingQueueIds = state.processingQueueIds.filter((id) => id !== videoId);
+  await loadVideos();
+}
 
-  state.processingQueueIds = state.processingQueueIds.filter((id) => !result.cleared.includes(id));
+function selectLibraryVideo(videoId, shouldSelect) {
   state.activeRange = null;
-  elements.clearRangeBtn.disabled = true;
-  elements.statusPill.textContent = `Cleared data from ${result.cleared.length} video(s).`;
-  await loadVideos();
-}
-
-async function clearSelectedData() {
-  const videos = selectedProcessedVideos();
-  if (!videos.length) {
-    throw new Error('Select one or more processed videos first.');
-  }
-
-  await clearDataByIds(videos.map((video) => video.id));
-}
-
-async function clearConflictData() {
-  if (!state.overlapConflictId) {
-    throw new Error('No conflicting processed video data to clear.');
-  }
-
-  await clearDataByIds([state.overlapConflictId]);
-}
-
-async function deleteSelected() {
-  const video = selectedVideo();
-  if (!video) return;
-  await request(`/videos/${video.id}`, { method: 'DELETE' });
-  state.selectedId = null;
-  await loadVideos();
-}
-
-function setQueued(videoId, shouldQueue) {
-  if (shouldQueue) {
-    if (!state.processingQueueIds.includes(videoId)) {
-      state.processingQueueIds.push(videoId);
+  if (shouldSelect) {
+    if (!state.selectedIds.includes(videoId)) {
+      state.selectedIds.push(videoId);
     }
   } else {
-    state.processingQueueIds = state.processingQueueIds.filter((id) => id !== videoId);
+    state.selectedIds = state.selectedIds.filter((id) => id !== videoId);
   }
   renderVideos();
+  runAction(() => renderSelection());
 }
 
 function clearQueue() {
   state.processingQueueIds = [];
+  renderVideos();
+}
+
+function removeFromQueue(videoId) {
+  state.processingQueueIds = state.processingQueueIds.filter((id) => id !== videoId);
   renderVideos();
 }
 
@@ -815,6 +871,7 @@ function beginPolling() {
       if (state.isProcessingQueue) {
         state.processingQueueIds = [];
         state.isProcessingQueue = false;
+        elements.statusPill.textContent = 'Queue complete';
         renderVideos();
       }
     }
@@ -847,27 +904,67 @@ elements.manualPath.addEventListener('keydown', (event) => {
   }
 });
 
-elements.refreshBtn.addEventListener('click', () => runAction(loadVideos));
-elements.clearDataBtn.addEventListener('click', () => runAction(clearSelectedData));
-elements.clearConflictBtn.addEventListener('click', () => runAction(clearConflictData));
-elements.analyzeBtn.addEventListener('click', () => runAction(analyzeSelected));
 elements.processQueueBtn.addEventListener('click', () => runAction(processQueue));
 elements.exploreRangeBtn.addEventListener('click', () => runAction(exploreRange));
-elements.clearRangeBtn.addEventListener('click', () => runAction(clearRange));
 elements.clearQueueBtn.addEventListener('click', clearQueue);
-elements.queueStartTime.addEventListener('change', renderQueueControls);
-elements.queueEndTime.addEventListener('change', renderQueueControls);
-elements.queueStartTime.addEventListener('input', renderQueueControls);
-elements.queueEndTime.addEventListener('input', renderQueueControls);
-elements.deleteBtn.addEventListener('click', () => runAction(deleteSelected));
+elements.queueDate.addEventListener('change', renderQueueControls);
+elements.queueDate.addEventListener('input', renderQueueControls);
+elements.rangeDate.addEventListener('change', () => {
+  if (elements.rangeDate.type === 'date') {
+    elements.rangeDate.dataset.lastDate = elements.rangeDate.value;
+  }
+});
+elements.motionStream.addEventListener('error', () => {
+  clearVideoPlayer();
+});
+['loadedmetadata', 'play', 'seeked', 'timeupdate'].forEach((eventName) => {
+  elements.motionStream.addEventListener(eventName, () => {
+    scheduleMotionOverlay();
+    updateVideoScrubber();
+    updateVideoControls();
+  });
+});
+['pause', 'ended'].forEach((eventName) => {
+  elements.motionStream.addEventListener(eventName, updateVideoControls);
+});
+elements.motionOverlay.addEventListener('error', () => {
+  elements.motionOverlay.hidden = true;
+});
+elements.videoPlayBtn.addEventListener('click', async () => {
+  if (elements.motionStream.paused) {
+    await elements.motionStream.play();
+  } else {
+    elements.motionStream.pause();
+  }
+  updateVideoControls();
+});
+elements.videoStopBtn.addEventListener('click', () => {
+  elements.motionStream.pause();
+  elements.motionStream.currentTime = 0;
+  updateVideoScrubber();
+  scheduleMotionOverlay();
+  updateVideoControls();
+});
+elements.videoSeek.addEventListener('input', () => {
+  const timestamp = Number(elements.videoSeek.value);
+  if (!Number.isFinite(timestamp)) return;
+  elements.motionStream.currentTime = timestamp;
+  updateVideoScrubber();
+  scheduleMotionOverlay();
+});
 elements.videoList.addEventListener('change', (event) => {
-  const checkbox = event.target.closest('[data-video-check]');
-  if (!checkbox) return;
+  const selector = event.target.closest('[data-video-check]');
+  if (!selector) return;
 
-  const videoId = Number(checkbox.dataset.videoCheck);
-  setQueued(videoId, checkbox.checked);
+  selectLibraryVideo(Number(selector.dataset.videoCheck), selector.checked);
 });
 elements.videoList.addEventListener('click', (event) => {
+  const removeButton = event.target.closest('[data-video-remove]');
+  if (removeButton) {
+    runAction(() => deleteLibraryVideo(Number(removeButton.dataset.videoRemove)));
+    return;
+  }
+
   const openButton = event.target.closest('[data-video-open]');
   if (!openButton) return;
   runAction(() => selectVideo(Number(openButton.dataset.videoOpen)));
@@ -875,7 +972,7 @@ elements.videoList.addEventListener('click', (event) => {
 elements.queueList.addEventListener('click', (event) => {
   const removeButton = event.target.closest('[data-queue-remove]');
   if (removeButton) {
-    setQueued(Number(removeButton.dataset.queueRemove), false);
+    removeFromQueue(Number(removeButton.dataset.queueRemove));
     return;
   }
 
@@ -910,11 +1007,17 @@ elements.queueList.addEventListener('drop', (event) => {
 window.addEventListener('resize', () => renderSelection());
 
 async function bootstrap() {
+  const today = todayValue();
+  elements.queueDate.value = today;
+  elements.rangeDate.value = today;
   elements.statusPill.textContent = 'Starting backend';
   await waitForBackend();
   await loadVideos();
   if (state.videos.some((video) => video.status === 'analyzing')) {
+    elements.statusPill.textContent = 'Analyzing queued videos';
     beginPolling();
+  } else {
+    elements.statusPill.textContent = 'Idle';
   }
 }
 

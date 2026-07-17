@@ -1,8 +1,11 @@
 const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
 
 let backendProcess = null;
+let cleanupBeforeQuitComplete = false;
 
 function startBackend() {
   const serverPath = path.join(__dirname, 'backend', 'server.py');
@@ -47,6 +50,64 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
+function requestBackendCleanup() {
+  return new Promise((resolve) => {
+    const request = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: 8765,
+        path: '/session-data',
+        method: 'DELETE',
+        timeout: 1000
+      },
+      (response) => {
+        response.resume();
+        response.on('end', resolve);
+      }
+    );
+
+    request.on('timeout', () => {
+      request.destroy();
+      resolve();
+    });
+    request.on('error', resolve);
+    request.end();
+  });
+}
+
+function removeDataDirectory() {
+  const dataPath = path.join(__dirname, 'data');
+  try {
+    fs.rmSync(dataPath, { recursive: true, force: true });
+  } catch (error) {
+    console.error(`Unable to remove app data directory: ${error.message}`);
+  }
+}
+
+function stopBackend() {
+  return new Promise((resolve) => {
+    if (!backendProcess) {
+      resolve();
+      return;
+    }
+
+    const processToStop = backendProcess;
+    backendProcess = null;
+    const fallback = setTimeout(resolve, 1200);
+    processToStop.once('exit', () => {
+      clearTimeout(fallback);
+      resolve();
+    });
+    processToStop.kill();
+  });
+}
+
+async function cleanupAndQuit() {
+  await requestBackendCleanup();
+  await stopBackend();
+  removeDataDirectory();
+}
+
 app.whenReady().then(() => {
   startBackend();
   createWindow();
@@ -64,11 +125,14 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
-  if (backendProcess) {
-    backendProcess.kill();
-    backendProcess = null;
+app.on('before-quit', (event) => {
+  if (cleanupBeforeQuitComplete) {
+    return;
   }
+
+  event.preventDefault();
+  cleanupBeforeQuitComplete = true;
+  cleanupAndQuit().finally(() => app.quit());
 });
 
 ipcMain.handle('pick-video-files', async () => {

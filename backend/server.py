@@ -1,14 +1,15 @@
 import json
+import mimetypes
 import os
 import re
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from db import get_connection, initialize_database, normalize_path, row_to_dict
-from motion import analyze_video, build_range_heatmap, read_video_metadata
+from db import clear_session_data, get_connection, initialize_database, normalize_path, row_to_dict
+from motion import analyze_video, build_range_heatmap, iter_motion_overlay_frames, motion_overlay_frame, read_video_metadata
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".m4v", ".webm"}
@@ -22,10 +23,124 @@ def json_response(handler, status, payload):
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Access-Control-Allow-Headers", "Content-Type")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
     handler.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def safe_json_response(handler, status, payload):
+    try:
+        json_response(handler, status, payload)
+    except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+        return
+
+
+def processed_video(video_id):
+    with get_connection() as connection:
+        video = connection.execute(
+            """
+            SELECT path, status, analysis_threshold, analysis_min_area
+            FROM videos
+            WHERE id = ?
+            """,
+            (video_id,),
+        ).fetchone()
+
+    if not video:
+        raise ValueError("Video not found.")
+    if video["status"] != "complete":
+        raise ValueError("Video has not been processed yet.")
+    return video
+
+
+def video_file_response(handler, path):
+    video_path = Path(path)
+    if not video_path.is_file():
+        raise ValueError("Video file is no longer available.")
+
+    file_size = video_path.stat().st_size
+    start = 0
+    end = max(0, file_size - 1)
+    status = 200
+    range_header = handler.headers.get("Range")
+    if range_header:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if not match:
+            raise ValueError("Invalid video range request.")
+        start = int(match.group(1) or 0)
+        end = int(match.group(2) or end)
+        if start > end or start >= file_size:
+            handler.send_response(416)
+            handler.send_header("Content-Range", f"bytes */{file_size}")
+            handler.end_headers()
+            return
+        end = min(end, file_size - 1)
+        status = 206
+
+    content_length = end - start + 1
+    content_type = mimetypes.guess_type(str(video_path))[0] or "video/mp4"
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(content_length))
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    if status == 206:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+    handler.end_headers()
+
+    with video_path.open("rb") as video_file:
+        video_file.seek(start)
+        remaining = content_length
+        while remaining:
+            chunk = video_file.read(min(64 * 1024, remaining))
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+            remaining -= len(chunk)
+
+
+def motion_overlay_frame_response(handler, video_id, timestamp_seconds):
+    video = processed_video(video_id)
+    frame = motion_overlay_frame(
+        video["path"],
+        timestamp_seconds,
+        threshold=float(video["analysis_threshold"] or 0.003),
+        min_area=int(video["analysis_min_area"] or 80),
+    )
+    handler.send_response(200)
+    handler.send_header("Content-Type", "image/jpeg")
+    handler.send_header("Content-Length", str(len(frame)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.end_headers()
+    handler.wfile.write(frame)
+
+
+def motion_stream_response(handler, video_id):
+    video = processed_video(video_id)
+
+    boundary = "motionframe"
+    handler.send_response(200)
+    handler.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.end_headers()
+
+    for frame in iter_motion_overlay_frames(
+        video["path"],
+        threshold=float(video["analysis_threshold"] or 0.003),
+        min_area=int(video["analysis_min_area"] or 80),
+    ):
+        try:
+            handler.wfile.write(f"--{boundary}\r\n".encode("ascii"))
+            handler.wfile.write(b"Content-Type: image/jpeg\r\n")
+            handler.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii"))
+            handler.wfile.write(frame)
+            handler.wfile.write(b"\r\n")
+            handler.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
 
 
 def read_json(handler):
@@ -59,47 +174,17 @@ def get_videos():
         return [row_to_dict(row) for row in rows]
 
 
-def parse_datetime(value, field_name="datetime"):
+def parse_date(value, field_name="date"):
     if not value:
         raise ValueError(f"{field_name} is required.")
     try:
-        return datetime.fromisoformat(value)
+        return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
     except ValueError as exc:
-        raise ValueError(f"{field_name} must be a valid ISO datetime.") from exc
+        raise ValueError(f"{field_name} must be a valid date.") from exc
 
 
 def to_iso(value):
     return value.replace(microsecond=0).isoformat()
-
-
-def format_duration(seconds):
-    seconds = int(round(abs(float(seconds or 0))))
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    remaining_seconds = seconds % 60
-
-    parts = []
-    if hours:
-        parts.append(f"{hours}h")
-    if minutes or hours:
-        parts.append(f"{minutes}m")
-    parts.append(f"{remaining_seconds}s")
-    return " ".join(parts)
-
-
-def queue_duration_error(total_video_seconds, total_range_seconds):
-    video_seconds = int(round(total_video_seconds))
-    range_seconds = int(round(total_range_seconds))
-    difference = abs(video_seconds - range_seconds)
-    if difference == 0:
-        return None
-
-    return (
-        "The length of the selected videos does not match the timestamps provided "
-        f"by a difference of {format_duration(difference)}. "
-        f"Selected videos: {format_duration(video_seconds)}. "
-        f"Timestamps: {format_duration(range_seconds)}."
-    )
 
 
 def refresh_missing_queue_metadata(connection, ordered_ids, by_id):
@@ -156,73 +241,39 @@ def refresh_missing_queue_metadata(connection, ordered_ids, by_id):
     return refreshed
 
 
-def queue_overlap_error(connection, start_dt, end_dt, ignored_video_ids=None):
-    ignored_ids = [int(video_id) for video_id in (ignored_video_ids or [])]
-    ignored_filter = ""
-    parameters = [to_iso(end_dt), to_iso(start_dt)]
-    if ignored_ids:
-        ignored_filter = f"AND id NOT IN ({','.join('?' for _ in ignored_ids)})"
-        parameters.extend(ignored_ids)
-
-    row = connection.execute(
-        f"""
-        SELECT id, name, start_time, end_time
-        FROM videos
-        WHERE start_time IS NOT NULL
-          AND end_time IS NOT NULL
-          AND start_time < ?
-          AND end_time > ?
-          {ignored_filter}
-          AND (
-              status = 'analyzing'
-              OR EXISTS (
-                  SELECT 1
-                  FROM motion_samples
-                  WHERE motion_samples.video_id = videos.id
-                  LIMIT 1
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM video_artifacts
-                  WHERE video_artifacts.video_id = videos.id
-                  LIMIT 1
-              )
-          )
-        ORDER BY start_time
-        LIMIT 1
-        """,
-        parameters,
-    ).fetchone()
-
-    if not row:
-        return None
-
-    return (
-        "The selected time range overlaps video data that has already been processed. "
-        f"Conflict: {row['name']} from {row['start_time']} to {row['end_time']}."
-    )
-
-
-def add_location(location, recursive=True):
+def add_location(location, recursive=True, video_date=None):
     paths = list_video_paths(location, recursive=recursive)
     added = []
     skipped = []
+    existing_files = []
+    parsed_video_date = parse_date(video_date, "video_date") if video_date else None
 
     with get_connection() as connection:
         for path in paths:
             name = os.path.basename(path)
             try:
+                existing = connection.execute(
+                    "SELECT id, status FROM videos WHERE path = ?",
+                    (path,),
+                ).fetchone()
+                if existing:
+                    existing_files.append(
+                        {"id": existing["id"], "path": path, "name": name, "status": existing["status"]}
+                    )
+                    continue
+
                 metadata = read_video_metadata(path)
                 duration_seconds = metadata["duration_seconds"]
                 cursor = connection.execute(
                     """
                     INSERT INTO videos
-                      (path, name, duration_seconds, fps, total_frames)
-                    VALUES (?, ?, ?, ?, ?)
+                      (path, name, video_date, duration_seconds, fps, total_frames)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         path,
                         name,
+                        parsed_video_date,
                         duration_seconds,
                         metadata["fps"],
                         metadata["total_frames"],
@@ -233,13 +284,14 @@ def add_location(location, recursive=True):
                         "id": cursor.lastrowid,
                         "path": path,
                         "name": name,
+                        "video_date": parsed_video_date,
                         "duration_seconds": duration_seconds,
                     }
                 )
             except Exception:
                 skipped.append(path)
 
-    return {"added": added, "skipped": skipped}
+    return {"added": added, "skipped": skipped, "existing": existing_files}
 
 
 def video_by_id(video_id):
@@ -286,9 +338,12 @@ def clear_video_data(video_ids):
                 SET status = 'pending',
                     analyzed_at = NULL,
                     error = NULL,
+                    video_date = NULL,
                     start_time = NULL,
                     end_time = NULL,
                     analysis_sample_interval = 0.5,
+                    analysis_threshold = 0.003,
+                    analysis_min_area = 80,
                     processed_frames = 0,
                     progress_percent = 0,
                     progress_message = '',
@@ -304,15 +359,12 @@ def clear_video_data(video_ids):
     return {"cleared": cleared, "skipped": skipped}
 
 
-def save_analysis(video_id, summary):
+def save_analysis(video_id, summary, settings=None):
+    settings = settings or {}
     with get_connection() as connection:
-        video = connection.execute("SELECT start_time, end_time, duration_seconds FROM videos WHERE id = ?", (video_id,)).fetchone()
-        video_start = datetime.fromisoformat(video["start_time"]) if video and video["start_time"] else None
-        video_end = datetime.fromisoformat(video["end_time"]) if video and video["end_time"] else None
-        assigned_duration = (video_end - video_start).total_seconds() if video_start and video_end else 0
-        time_scale = assigned_duration / summary.duration_seconds if assigned_duration > 0 and summary.duration_seconds > 0 else 1
-        wall_sample_interval = assigned_duration / len(summary.samples) if assigned_duration > 0 and summary.samples else summary.sample_interval
-        motion_seconds = round(sum(sample["has_motion"] for sample in summary.samples) * wall_sample_interval, 3)
+        video = connection.execute("SELECT video_date FROM videos WHERE id = ?", (video_id,)).fetchone()
+        video_date = video["video_date"] if video else None
+        motion_seconds = round(sum(sample["has_motion"] for sample in summary.samples) * summary.sample_interval, 3)
 
         connection.execute("DELETE FROM motion_samples WHERE video_id = ?", (video_id,))
         connection.execute("DELETE FROM video_artifacts WHERE video_id = ?", (video_id,))
@@ -326,7 +378,7 @@ def save_analysis(video_id, summary):
                 (
                     video_id,
                     sample["timestamp_sec"],
-                    to_iso(video_start + timedelta(seconds=sample["timestamp_sec"] * time_scale)) if video_start else None,
+                    video_date,
                     sample["score"],
                     sample["motion_area"],
                     sample["has_motion"],
@@ -344,6 +396,8 @@ def save_analysis(video_id, summary):
                 fps = ?,
                 total_frames = ?,
                 analysis_sample_interval = ?,
+                analysis_threshold = ?,
+                analysis_min_area = ?,
                 processed_frames = ?,
                 progress_percent = 100,
                 progress_message = 'Complete',
@@ -356,7 +410,9 @@ def save_analysis(video_id, summary):
                 summary.duration_seconds,
                 summary.fps,
                 summary.total_frames,
-                wall_sample_interval,
+                summary.sample_interval,
+                float(settings.get("threshold", 0.003)),
+                int(settings.get("min_area", 80)),
                 summary.total_frames,
                 summary.motion_events,
                 motion_seconds,
@@ -459,7 +515,7 @@ def run_analysis(video_id, settings=None):
                 progress_percent,
             ),
         )
-        save_analysis(video_id, summary)
+        save_analysis(video_id, summary, settings)
     except Exception as exc:
         mark_video(video_id, "error", str(exc))
     finally:
@@ -481,14 +537,11 @@ def start_analysis(video_id, settings=None):
     return {"started": True, "settings": settings}
 
 
-def assign_queue_times(video_ids, start_time, end_time):
+def assign_queue_dates(video_ids, video_date):
     if not video_ids:
         raise ValueError("video_ids is required.")
 
-    start_dt = parse_datetime(start_time, "start_time")
-    end_dt = parse_datetime(end_time, "end_time")
-    if end_dt <= start_dt:
-        raise ValueError("end_time must be after start_time.")
+    parsed_video_date = parse_date(video_date, "video_date")
 
     ordered_ids = []
     for value in video_ids:
@@ -510,34 +563,16 @@ def assign_queue_times(video_ids, start_time, end_time):
 
         by_id = refresh_missing_queue_metadata(connection, ordered_ids, by_id)
         connection.commit()
-        total_video_seconds = sum(max(float(by_id[video_id].get("duration_seconds") or 0), 0) for video_id in ordered_ids)
-        total_range_seconds = (end_dt - start_dt).total_seconds()
-        duration_error = queue_duration_error(total_video_seconds, total_range_seconds)
-        if duration_error:
-            raise ValueError(duration_error)
 
-        overlap_error = queue_overlap_error(connection, start_dt, end_dt, ignored_video_ids=ordered_ids)
-        if overlap_error:
-            raise ValueError(overlap_error)
-
-        fallback_seconds = total_range_seconds / len(ordered_ids)
-        current_start = start_dt
         assignments = []
 
-        for index, video_id in enumerate(ordered_ids):
-            if index == len(ordered_ids) - 1:
-                current_end = end_dt
-            elif total_video_seconds > 0:
-                ratio = max(float(by_id[video_id].get("duration_seconds") or 0), 0) / total_video_seconds
-                current_end = current_start + timedelta(seconds=total_range_seconds * ratio)
-            else:
-                current_end = current_start + timedelta(seconds=fallback_seconds)
-
+        for video_id in ordered_ids:
             connection.execute(
                 """
                 UPDATE videos
-                SET start_time = ?,
-                    end_time = ?,
+                SET video_date = ?,
+                    start_time = NULL,
+                    end_time = NULL,
                     status = 'pending',
                     error = NULL,
                     processed_frames = 0,
@@ -545,26 +580,23 @@ def assign_queue_times(video_ids, start_time, end_time):
                     progress_message = ''
                 WHERE id = ?
                 """,
-                (to_iso(current_start), to_iso(current_end), video_id),
+                (parsed_video_date, video_id),
             )
             assignments.append(
                 {
                     "id": video_id,
-                    "start_time": to_iso(current_start),
-                    "end_time": to_iso(current_end),
+                    "video_date": parsed_video_date,
                 }
             )
-            current_start = current_end
 
     return assignments
 
 
 def process_queue(payload):
     settings = validate_analysis_settings(payload or {})
-    assignments = assign_queue_times(
+    assignments = assign_queue_dates(
         payload.get("video_ids") or [],
-        payload.get("start_time"),
-        payload.get("end_time"),
+        payload.get("video_date"),
     )
 
     started = []
@@ -634,22 +666,19 @@ def result_for_video(video_id):
             (video_id,),
         ).fetchone()
 
+    video_dict = row_to_dict(video)
+    artifact_dict = row_to_dict(artifact) or {}
+
     return {
-        "video": row_to_dict(video),
+        "video": video_dict,
         "samples": [row_to_dict(row) for row in samples],
         "frequency": [row_to_dict(row) for row in frequency],
-        "artifact": row_to_dict(artifact),
+        "artifact": artifact_dict,
     }
 
 
-def range_results(start_time, end_time):
-    start_dt = parse_datetime(start_time, "start")
-    end_dt = parse_datetime(end_time, "end")
-    if end_dt <= start_dt:
-        raise ValueError("end must be after start.")
-
-    start_iso = to_iso(start_dt)
-    end_iso = to_iso(end_dt)
+def range_results(video_date):
+    parsed_video_date = parse_date(video_date, "date")
 
     with get_connection() as connection:
         samples = connection.execute(
@@ -657,7 +686,7 @@ def range_results(start_time, end_time):
             SELECT ms.video_id,
                    v.name AS video_name,
                    v.path AS video_path,
-                   v.start_time AS video_start_time,
+                   v.video_date,
                    v.analysis_sample_interval,
                    ms.timestamp_sec,
                    ms.absolute_time,
@@ -666,25 +695,21 @@ def range_results(start_time, end_time):
                    ms.has_motion
             FROM motion_samples ms
             JOIN videos v ON v.id = ms.video_id
-            WHERE ms.absolute_time IS NOT NULL
-              AND ms.absolute_time >= ?
-              AND ms.absolute_time <= ?
-            ORDER BY ms.absolute_time
+            WHERE v.video_date = ?
+            ORDER BY v.name, ms.timestamp_sec
             """,
-            (start_iso, end_iso),
+            (parsed_video_date,),
         ).fetchall()
 
         videos = connection.execute(
             """
-            SELECT id, path, name, start_time, end_time, duration_seconds, analysis_sample_interval
+            SELECT id, path, name, video_date, duration_seconds, analysis_sample_interval
             FROM videos
-            WHERE start_time IS NOT NULL
-              AND end_time IS NOT NULL
-              AND start_time <= ?
-              AND end_time >= ?
-            ORDER BY start_time
+            WHERE video_date = ?
+              AND status = 'complete'
+            ORDER BY name
             """,
-            (end_iso, start_iso),
+            (parsed_video_date,),
         ).fetchall()
 
     sample_dicts = [row_to_dict(row) for row in samples]
@@ -697,17 +722,11 @@ def range_results(start_time, end_time):
     segments = []
     for video in videos:
         row = row_to_dict(video)
-        video_start = datetime.fromisoformat(row["start_time"])
-        video_end = datetime.fromisoformat(row["end_time"])
-        segment_start = max(start_dt, video_start)
-        segment_end = min(end_dt, video_end)
-        if segment_end <= segment_start:
-            continue
         segments.append(
             {
                 "path": row["path"],
-                "start_offset": (segment_start - video_start).total_seconds(),
-                "end_offset": (segment_end - video_start).total_seconds(),
+                "start_offset": 0,
+                "end_offset": max(float(row.get("duration_seconds") or 0), 0),
             }
         )
 
@@ -715,9 +734,7 @@ def range_results(start_time, end_time):
 
     return {
         "range": {
-            "start_time": start_iso,
-            "end_time": end_iso,
-            "duration_seconds": round((end_dt - start_dt).total_seconds(), 3),
+            "date": parsed_video_date,
             "video_count": len(segments),
             "motion_events": motion_events,
             "motion_seconds": motion_seconds,
@@ -744,18 +761,28 @@ class MotionRequestHandler(BaseHTTPRequestHandler):
                 json_response(
                     self,
                     200,
-                    range_results(
-                        query.get("start", [None])[0],
-                        query.get("end", [None])[0],
-                    ),
+                    range_results(query.get("date", [None])[0]),
                 )
             elif re.fullmatch(r"/videos/\d+/results", path):
                 video_id = int(path.split("/")[2])
                 json_response(self, 200, result_for_video(video_id))
+            elif re.fullmatch(r"/videos/\d+/file", path):
+                video_id = int(path.split("/")[2])
+                video_file_response(self, processed_video(video_id)["path"])
+            elif re.fullmatch(r"/videos/\d+/overlay-frame", path):
+                video_id = int(path.split("/")[2])
+                query = parse_qs(parsed_url.query)
+                timestamp_seconds = float(query.get("time", ["0"])[0])
+                motion_overlay_frame_response(self, video_id, timestamp_seconds)
+            elif re.fullmatch(r"/videos/\d+/motion-stream", path):
+                video_id = int(path.split("/")[2])
+                motion_stream_response(self, video_id)
             else:
                 json_response(self, 404, {"error": "Not found"})
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
         except Exception as exc:
-            json_response(self, 400, {"error": str(exc)})
+            safe_json_response(self, 400, {"error": str(exc)})
 
     def do_POST(self):
         try:
@@ -769,7 +796,7 @@ class MotionRequestHandler(BaseHTTPRequestHandler):
                 json_response(
                     self,
                     201,
-                    add_location(location, payload.get("recursive", True)),
+                    add_location(location, payload.get("recursive", True), payload.get("video_date")),
                 )
             elif path == "/videos/clear-data":
                 json_response(self, 200, clear_video_data(payload.get("video_ids") or []))
@@ -781,7 +808,7 @@ class MotionRequestHandler(BaseHTTPRequestHandler):
             else:
                 json_response(self, 404, {"error": "Not found"})
         except Exception as exc:
-            json_response(self, 400, {"error": str(exc)})
+            safe_json_response(self, 400, {"error": str(exc)})
 
     def do_DELETE(self):
         try:
@@ -789,10 +816,13 @@ class MotionRequestHandler(BaseHTTPRequestHandler):
             if re.fullmatch(r"/videos/\d+", path):
                 delete_video(int(path.split("/")[2]))
                 json_response(self, 200, {"deleted": True})
+            elif path == "/session-data":
+                clear_session_data()
+                json_response(self, 200, {"cleared": True})
             else:
                 json_response(self, 404, {"error": "Not found"})
         except Exception as exc:
-            json_response(self, 400, {"error": str(exc)})
+            safe_json_response(self, 400, {"error": str(exc)})
 
     def log_message(self, format, *args):
         return

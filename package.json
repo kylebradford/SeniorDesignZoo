@@ -8,6 +8,6 @@
     "backend": "python backend/server.py"
   },
   "devDependencies": {
-    "electron": "^31.0.0"
+    "electron": "^43.1.0"
   }
 }
